@@ -1,0 +1,1125 @@
+import discord
+from discord import app_commands
+from discord.ext import tasks, commands
+import datetime
+import re
+import os
+import asyncio
+import aiohttp
+import logging
+import json
+import sqlite3
+import io
+import requests
+import random
+from typing import Optional
+import tempfile
+import subprocess
+import time
+import math
+import wave
+import struct
+
+# Создаем логгер
+logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)
+
+formatter = logging.Formatter(
+    '%(asctime)s - %(levelname)s - %(message)s',
+    datefmt='%Y-%m-%d %H:%M:%S'
+)
+
+file_handler = logging.FileHandler("bot.log", encoding='utf-8')
+file_handler.setFormatter(formatter)
+
+console_handler = logging.StreamHandler()
+console_handler.setFormatter(formatter)
+
+logger.addHandler(file_handler)
+logger.addHandler(console_handler)
+
+logging.getLogger('discord').setLevel(logging.WARNING)
+logging.getLogger('discord.http').setLevel(logging.WARNING)
+
+# Время запуска бота
+start_time = datetime.datetime.now()
+
+# Токен Discord
+DISCORD_TOKEN = "MTQwODY4OTk5MzY2ODM2MjQwMw.Goc2nw.zmlf21ccC6xMRREdU0CXjDd7hBm-CjQgmJjkaA"
+
+# Версия кода
+CODE_VERSION = "V-11.0"
+
+# ID владельца Discord бота
+DISCORD_OWNER_ID = 789628491800379422
+
+# ID основного сервера и роли модератора
+MAIN_SERVER_ID = 1434522954288468173
+MODERATOR_ROLE_ID = 1438064814290108416
+
+# Префикс для команд
+BOT_PREFIX = "!"
+
+# База данных для рассылки и модераторов
+class Database:
+    def __init__(self):
+        self.conn = sqlite3.connect('bot_database.db', check_same_thread=False)
+        self.create_tables()
+    
+    def create_tables(self):
+        """Создает таблицы для бота"""
+        cursor = self.conn.cursor()
+        
+        # Таблица для каналов рассылки
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS broadcast_channels (
+                channel_id TEXT PRIMARY KEY,
+                server_id TEXT,
+                server_name TEXT,
+                channel_name TEXT,
+                enabled BOOLEAN DEFAULT 1
+            )
+        ''')
+        
+        # Таблица для сообщений рассылки
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS broadcast_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                message TEXT,
+                author_id TEXT,
+                author_name TEXT,
+                timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
+                sent_count INTEGER DEFAULT 0
+            )
+        ''')
+        
+        # Таблица для модераторов
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS moderators (
+                user_id TEXT PRIMARY KEY,
+                user_name TEXT,
+                added_by TEXT,
+                added_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            )
+        ''')
+        
+        self.conn.commit()
+    
+    # Методы для рассылки
+    def add_channel(self, channel_id, server_id, server_name, channel_name):
+        """Добавляет канал для рассылки"""
+        cursor = self.conn.cursor()
+        cursor.execute('''
+            INSERT OR REPLACE INTO broadcast_channels 
+            (channel_id, server_id, server_name, channel_name, enabled)
+            VALUES (?, ?, ?, ?, 1)
+        ''', (str(channel_id), str(server_id), server_name, channel_name))
+        self.conn.commit()
+    
+    def remove_channel(self, channel_id):
+        """Удаляет канал из рассылки"""
+        cursor = self.conn.cursor()
+        cursor.execute('DELETE FROM broadcast_channels WHERE channel_id = ?', (str(channel_id),))
+        self.conn.commit()
+    
+    def get_all_channels(self):
+        """Получает все каналы для рассылки"""
+        cursor = self.conn.cursor()
+        cursor.execute('SELECT * FROM broadcast_channels WHERE enabled = 1')
+        return cursor.fetchall()
+    
+    def save_message(self, message, author_id, author_name):
+        """Сохраняет сообщение рассылки"""
+        cursor = self.conn.cursor()
+        cursor.execute('''
+            INSERT INTO broadcast_messages (message, author_id, author_name)
+            VALUES (?, ?, ?)
+        ''', (message, str(author_id), author_name))
+        self.conn.commit()
+        return cursor.lastrowid
+    
+    def update_sent_count(self, message_id, count):
+        """Обновляет счетчик отправленных сообщений"""
+        cursor = self.conn.cursor()
+        cursor.execute('''
+            UPDATE broadcast_messages SET sent_count = ? WHERE id = ?
+        ''', (count, message_id))
+        self.conn.commit()
+    
+    # Методы для модераторов
+    def add_moderator(self, user_id, user_name, added_by):
+        """Добавляет модератора"""
+        cursor = self.conn.cursor()
+        cursor.execute('''
+            INSERT OR REPLACE INTO moderators (user_id, user_name, added_by)
+            VALUES (?, ?, ?)
+        ''', (str(user_id), user_name, str(added_by)))
+        self.conn.commit()
+    
+    def remove_moderator(self, user_id):
+        """Удаляет модератора"""
+        cursor = self.conn.cursor()
+        cursor.execute('DELETE FROM moderators WHERE user_id = ?', (str(user_id),))
+        self.conn.commit()
+    
+    def get_moderators(self):
+        """Получает список всех модераторов"""
+        cursor = self.conn.cursor()
+        cursor.execute('SELECT * FROM moderators')
+        return cursor.fetchall()
+    
+    def is_moderator(self, user_id):
+        """Проверяет, является ли пользователь модератором"""
+        cursor = self.conn.cursor()
+        cursor.execute('SELECT 1 FROM moderators WHERE user_id = ?', (str(user_id),))
+        return cursor.fetchone() is not None
+
+# Инициализация базы данных
+db = Database()
+
+# Полный список запрещенных слов
+banned_words = [
+    # Русские матерные слова (основные)
+    "блять", "блядь", "бля", "блядство", "блядский", "блядина", "блядун",
+    "хуй", "хуев", "хуёвый", "хуёвая", "хуёвое", "хуета", "хуетень", "хуило", "хуище",
+    "пизда", "пиздец", "пиздатый", "пиздатая", "pиздато", "пиздень", "пиздишь", "пиздой",
+    "ебать", "ебёт", "ебальник", "ебанашка", "ебанутый", "ебануться", "ебатория",
+    "ёб", "ёбаный", "ёбнуть", "ёбнутый",
+    "мудак", "мудачок", "мудила", "мудило", "мудозвон",
+    "гандон", "гондон",
+    "пидор", "пидорас", "пидорасина", "пидорюга", "пидорок", "пидрила", "пидр",
+    "шлюха", "шлюхова", "шлюшистый",
+    "проститутка", "проституция",
+    "сука", "суки", "сучара", "сучий", "сучка", "сучок",
+    "долбоёб", "долбоёбство", "долбаёб",
+    "залупа", "залупка", "залупистый", "залупляться",
+    "манда", "манды", "мандо",
+    "пиздец", "пиздос", "пиздёж", "пиздюк", "пиздюлина", "пиздюля",
+    "ахуеть", "охуеть", "охуительный", "охуенно", "охуенные",
+    "хуев", "хуя", "хуяк", "хуярить", "хуясе",
+
+    # Оскорбления и унижения
+    "дебил", "дебилоид", "дебильность",
+    "идиот", "идиотизм", "идиотский",
+    "дурак", "дурачина", "дурачок", "дурь",
+    "кретин", "кретиноид", "кретинизм",
+    "тупица", "тупой", "тупизм",
+    "олень", "оленевод",
+    "даун", "даунизм",
+    "умственноотсталый", "умственно отсталый",
+    "придурок", "придурочный",
+    "болван", "болванка", "болванить",
+    "остолоп", "остолопиться",
+    "негодяй", "негодяйка",
+    "подлец", "подлейший",
+    "сволочь", "сволочизм",
+    "мерзавец", "мерзость",
+    "ублюдок", "ублюдочный",
+    "выродок", "выродческий",
+    "тварь", "тварюка",
+
+    # Расистские и дискриминационные выражения
+    "ниггер", "нигер", "нигга", "ниггерский",
+    "негр", "негритос", "негроид",
+    "чурка", "чурбан", "чуркорез",
+    "хач", "хачик",
+    "черномазый", "черномазый",
+    "жид", "жидовин", "жидомасон",
+    "еврей", "еврейский",
+    "цыган", "цыганистый",
+    "кавказец", "кавказский",
+    "азиат", "азиаточка",
+    "нацист", "нацизм",
+    "фашист", "фашизм",
+
+    # Угрозы и насилие
+    "убью", "убить", "убийца", "убийство",
+    "зарежу", "резать", "резня",
+    "застрелю", "стрелять", "стрельба",
+    "изнасилую", "изнасилование", "насиловать",
+    "избить", "избиение", "изувечить",
+    "покалечить", "калечить",
+    "искалечить", "калека",
+    "смерть", "смертельный",
+    "умирай", "сдохни", "сдохнуть", "подыхай",
+    "отравлю", "отравить", "отрава",
+
+    # Наркотики и алкоголь
+    "наркота", "наркомания", "наркоман", "наркотик", "наркотики",
+    "трава", "травка",
+    "марихуана", "мариванна",
+    "героин", "герыч",
+    "кокаин", "кокс",
+    "лсд", "lsd",
+    "экстази", "экстаси",
+    "метамфетамин", "мет",
+    "алкаш", "алкоголик", "алкоголь", "алкоголизм",
+    "пьянь", "пьяный", "пьяница", "пьянка",
+
+    # Дополнительные неприличные слова
+    "гавно", "гавнецо", "гавнюк",
+    "дерьмо", "дерьмовый", "дерьмище",
+    "говно", "говенский", "говняный", "говноед",
+    "какашка", "какашечка",
+    "моча", "мочевой",
+    "урина", "уриновый",
+    "срака", "сраный", "срань",
+    "жопа", "жопный", "жопотряс",
+    "задница", "задний",
+    "анальный", "анус",
+    "вагина", "вагинальный",
+    "пенис", "пенисный",
+    "секс", "сексуальный",
+    "оргия", "оргический",
+    "педофил", "педофилия",
+    "извращенец", "извращение",
+    "изнасилование", "насильник",
+    "педераст", "педерастия",
+
+    # Английские плохие слова
+    "fuck", "fucking", "fucked", "fucker", "fuckoff", "fuckyou",
+    "shit", "shity", "shitty", "shitter",
+    "bitch", "bitches", "bitching", "bitchy",
+    "asshole", "assholes",
+    "dick", "dicks", "dickhead",
+    "pussy", "pussies",
+    "cunt", "cunts",
+    "nigger", "niggers", "nigga", "niggas",
+    "whore", "whores", "whoring",
+    "slut", "sluts", "slutty",
+    "bastard", "bastards",
+    "motherfucker", "motherfuckers",
+    "damn", "damned",
+    "hell", "hellish",
+    "cock", "cocks", "cockhead",
+    "piss", "pissing", "pisser",
+    "faggot", "faggots",
+    "retard", "retarded", "retards",
+    "idiot", "idiots", "idiotic",
+    "stupid", "stupidity",
+    "dumb", "dumber", "dumbest",
+    "kill", "killing", "killer",
+    "die", "dying", "died",
+    "death", "dead", "deadly",
+    "drugs", "drug",
+    "alcohol", "alcoholic",
+
+    # Эвфемизмы и замаскированные слова
+    "бля", "бляха", "бляшки",
+    "хер", "херить", "херня",
+    "хрен", "хрень", "хреновый",
+    "фиг", "фига", "фиговый",
+    "чёрт", "чёртов", "чёртовый",
+    "блэт", "блеат", "блеать",
+    "хую", "хуюшки",
+    "пизд", "пиздато", "пиздаче",
+    "еби", "ебитесь",
+    "ёб", "ёба", "ёбнул",
+    "ёбаный", "ебаный",
+    "ёпта", "епта", "ёпт", "епт",
+
+    # Дополнительные варианты и опечатки
+    "6ля", "6лять", "6лядь",
+    "xyй", "xyё", "xyя",
+    "пизд@", "еба@",
+    "еб@ть",
+    "су4ка", "су@ка",
+    "дауны", "даунов",
+    "д@ун",
+    "с@ка",
+    "муд@к",
+    "архипиздрит",
+    "выёбываться",
+    "гондон",
+    "доебываться",
+    "елда", "елдак",
+    "жополиз",
+    "задрот",
+    "курва",
+    "лох",
+    "мразь",
+    "падла",
+    "падлюка",
+    "педрик",
+    "пердун",
+    "сучье",
+    "тупая", "тупой",
+    "уёбок",
+    "хохол",
+    "чмо",
+    "шлюхи",
+    "fack", "fak",
+    "sheat",
+    "biatch",
+    "dildo",
+    "fag",
+    "gay",
+    "homo",
+    "lesbian",
+    "niger",
+    "porn", "porno",
+    "sex",
+    "sux",
+    "suck",
+]
+
+# Компилируем регулярное выражение для поиска запрещенных слов
+banned_pattern = re.compile(
+    r'\b(?:' + '|'.join(re.escape(word) for word in banned_words) + r')\b', 
+    re.IGNORECASE
+)
+
+# ===== ФУНКЦИИ ДЛЯ СТАТУСА =====
+
+def get_uptime():
+    """Возвращает время работы бота"""
+    uptime = datetime.datetime.now() - start_time
+    days = uptime.days
+    hours, remainder = divmod(uptime.seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    
+    if days > 0:
+        return f"{days}д {hours}ч {minutes}м"
+    elif hours > 0:
+        return f"{hours}ч {minutes}м"
+    else:
+        return f"{minutes}м"
+
+async def update_bot_status(client):
+    """Обновление статуса бота"""
+    try:
+        uptime_str = get_uptime()
+        
+        activity = discord.Activity(
+            type=discord.ActivityType.watching,
+            name=f"готов к работе⚡ | {CODE_VERSION}"
+        )
+        
+        await client.change_presence(activity=activity)
+        
+    except Exception as e:
+        logger.error(f"❌ Ошибка обновления статуса: {e}")
+
+# ===== ПРОВЕРКИ ДОСТУПА =====
+
+def is_owner():
+    """Проверяет, является ли пользователь владельцем бота"""
+    async def predicate(interaction: discord.Interaction):
+        return interaction.user.id == DISCORD_OWNER_ID
+    return app_commands.check(predicate)
+
+def is_moderator():
+    """Проверяет, является ли пользователь модератором"""
+    async def predicate(interaction: discord.Interaction):
+        return db.is_moderator(interaction.user.id)
+    return app_commands.check(predicate)
+
+def is_main_server():
+    """Проверяет, находится ли команда на основном сервере"""
+    async def predicate(interaction: discord.Interaction):
+        return interaction.guild.id == MAIN_SERVER_ID
+    return app_commands.check(predicate)
+
+def can_use_management_commands():
+    """Проверяет, может ли пользователь использовать команды управления"""
+    async def predicate(interaction: discord.Interaction):
+        # Проверяем права администратора на текущем сервере
+        if interaction.user.guild_permissions.administrator:
+            return True
+        
+        # Проверяем, является ли пользователь модератором
+        if db.is_moderator(interaction.user.id):
+            return True
+        
+        return False
+    return app_commands.check(predicate)
+
+# ===== ОСНОВНОЙ DISCORD БОТ =====
+
+class DiscordBot(commands.Bot):
+    def __init__(self):
+        intents = discord.Intents.all()
+        super().__init__(
+            command_prefix=BOT_PREFIX,
+            intents=intents,
+            help_command=None
+        )
+        self.synced = False
+    
+    async def setup_hook(self):
+        """Настройка бота при запуске"""
+        logger.info("⚙️ Настройка Discord бота...")
+        logger.info("✅ Discord бот настроен")
+    
+    async def on_ready(self):
+        """Событие при готовности бота"""
+        logger.info(f"✅ Discord бот запущен как {self.user.name}")
+        logger.info(f"🔗 ID бота: {self.user.id}")
+        logger.info(f"🌐 Количество серверов: {len(self.guilds)}")
+        
+        # Синхронизация команд
+        if not self.synced:
+            try:
+                synced = await self.tree.sync()
+                logger.info(f"✅ Синхронизировано {len(synced)} команд")
+                self.synced = True
+            except Exception as e:
+                logger.error(f"❌ Ошибка синхронизации команд: {e}")
+        
+        await update_bot_status(self)
+    
+    async def on_message(self, message):
+        """Обработка входящих сообщений"""
+        if message.author.bot:
+            return
+        
+        # Улучшенная проверка на запрещенные слова
+        if banned_pattern.search(message.content.lower()):
+            try:
+                await message.delete()
+                
+                # Создаем embed для предупреждения
+                embed = discord.Embed(
+                    title="🚫 Сообщение удалено",
+                    description="Ваше сообщение содержит запрещенные слова!",
+                    color=0xff0000,
+                    timestamp=datetime.datetime.now()
+                )
+                embed.add_field(name="Пользователь", value=message.author.mention, inline=True)
+                embed.add_field(name="Канал", value=message.channel.mention, inline=True)
+                embed.set_footer(text="Система модерации")
+                
+                warning_msg = await message.channel.send(embed=embed)
+                logger.info(f"🚫 Удалено сообщение с запрещенными словами от {message.author}")
+                
+                # Удаляем предупреждение через 20 секунд
+                await asyncio.sleep(20)
+                await warning_msg.delete()
+                return
+                
+            except Exception as e:
+                logger.error(f"❌ Ошибка удаления сообщения: {e}")
+        
+        await self.process_commands(message)
+    
+    async def on_member_join(self, member):
+        """Событие при присоединении пользователя к основному серверу"""
+        if member.guild.id == MAIN_SERVER_ID:
+            try:
+                # Выдаем роль модератора, если пользователь есть в базе
+                if db.is_moderator(member.id):
+                    role = member.guild.get_role(MODERATOR_ROLE_ID)
+                    if role:
+                        await member.add_roles(role)
+                        logger.info(f"✅ Выдана роль модератора пользователю {member}")
+            except Exception as e:
+                logger.error(f"❌ Ошибка выдачи роли модератора: {e}")
+
+# Создаем экземпляр бота
+bot = DiscordBot()
+
+# ===== КОМАНДЫ SLASH =====
+
+@bot.tree.command(name="help", description="Показать справку по командам")
+async def help_command(interaction: discord.Interaction):
+    """Команда помощи"""
+    embed = discord.Embed(
+        title="📖 Помощь по командам бота",
+        description="Доступные команды:",
+        color=0x00ff00
+    )
+    
+    # 📊 Информационные команды (базовые)
+    embed.add_field(
+        name="📊 Базовые команды",
+        value=(
+            "`/help` - Показать эту справку\n"
+            "`/status` - Статус бота\n"
+            "`/ping` - Проверить задержку\n"
+            "`/server_info` - Информация о сервере\n"
+            "`/user_info` - Информация о пользователе"
+        ),
+        inline=False
+    )
+    
+    # Проверяем права для показа команд управления
+    if (interaction.user.guild_permissions.administrator or 
+        db.is_moderator(interaction.user.id)):
+        embed.add_field(
+            name="⚙️ Команды управления",
+            value=(
+                "`/clear` - Очистить сообщения\n"
+                "`/ban` - Забанить пользователя\n"
+                "`/kick` - Кикнуть пользователя\n"
+                "`/mute` - Заглушить пользователя"
+            ),
+            inline=False
+        )
+    
+    # Проверяем права для показа команд рассылки
+    if (interaction.guild.id == MAIN_SERVER_ID and 
+        (interaction.user.guild_permissions.administrator or 
+         db.is_moderator(interaction.user.id))):
+        embed.add_field(
+            name="📢 Команды рассылки",
+            value=(
+                "`/broadcast_add` - Добавить канал для рассылки\n"
+                "`/broadcast_remove` - Удалить канал из рассылки\n"
+                "`/broadcast_list` - Список каналов рассылки\n"
+                "`/broadcast_send` - Отправить рассылку"
+            ),
+            inline=False
+        )
+    
+    embed.set_footer(text=f"Версия бота: {CODE_VERSION}")
+    
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+@bot.tree.command(name="status", description="Показать статус бота")
+async def status_command(interaction: discord.Interaction):
+    """Команда статуса бота"""
+    uptime = get_uptime()
+    servers = len(bot.guilds)
+    
+    embed = discord.Embed(
+        title="🤖 Статус бота",
+        color=0x00ff00
+    )
+    
+    embed.add_field(name="✅ Статус", value="Работает", inline=True)
+    embed.add_field(name="⏱ Время работы", value=uptime, inline=True)
+    embed.add_field(name="🔗 Серверов", value=servers, inline=True)
+    embed.add_field(name="⚡ Версия", value=CODE_VERSION, inline=True)
+    embed.add_field(name="📊 Задержка", value=f"{round(bot.latency * 1000)}мс", inline=True)
+    
+    # Добавляем информацию о модераторах (только для владельца)
+    if interaction.user.id == DISCORD_OWNER_ID:
+        moderators = db.get_moderators()
+        embed.add_field(name="👥 Модераторов", value=len(moderators), inline=True)
+    
+    await interaction.response.send_message(embed=embed)
+
+@bot.tree.command(name="ping", description="Проверить задержку бота")
+async def ping_command(interaction: discord.Interaction):
+    """Команда проверки пинга"""
+    latency = round(bot.latency * 1000)
+    
+    if latency < 100:
+        color = 0x00ff00
+        status = "Отличная"
+    elif latency < 200:
+        color = 0xffff00
+        status = "Хорошая"
+    else:
+        color = 0xff0000
+        status = "Плохая"
+    
+    embed = discord.Embed(
+        title="🏓 Понг!",
+        description=f"Задержка: **{latency}мс**\nСтатус: **{status}**",
+        color=color
+    )
+    
+    await interaction.response.send_message(embed=embed)
+
+@bot.tree.command(name="server_info", description="Информация о сервере")
+async def server_info_command(interaction: discord.Interaction):
+    """Команда информации о сервере"""
+    guild = interaction.guild
+    
+    embed = discord.Embed(
+        title=f"📊 Информация о сервере {guild.name}",
+        color=0x00ff00
+    )
+    
+    embed.set_thumbnail(url=guild.icon.url if guild.icon else None)
+    
+    embed.add_field(name="👑 Владелец", value=guild.owner.mention, inline=True)
+    embed.add_field(name="🆔 ID сервера", value=guild.id, inline=True)
+    embed.add_field(name="📅 Создан", value=guild.created_at.strftime("%d.%m.%Y"), inline=True)
+    embed.add_field(name="👥 Участники", value=guild.member_count, inline=True)
+    embed.add_field(name="📚 Каналы", value=len(guild.channels), inline=True)
+    embed.add_field(name="😎 Роли", value=len(guild.roles), inline=True)
+    embed.add_field(name="✨ Буст уровня", value=guild.premium_tier, inline=True)
+    embed.add_field(name="🚀 Бусты", value=guild.premium_subscription_count, inline=True)
+    
+    await interaction.response.send_message(embed=embed)
+
+@bot.tree.command(name="user_info", description="Информация о пользователе")
+async def user_info_command(interaction: discord.Interaction, member: discord.Member = None):
+    """Команда информации о пользователе"""
+    if member is None:
+        member = interaction.user
+    
+    embed = discord.Embed(
+        title=f"👤 Информация о {member.display_name}",
+        color=member.color
+    )
+    
+    embed.set_thumbnail(url=member.avatar.url if member.avatar else member.default_avatar.url)
+    
+    embed.add_field(name="🔹 Имя пользователя", value=f"{member.name}#{member.discriminator}", inline=True)
+    embed.add_field(name="🔹 Отображаемое имя", value=member.display_name, inline=True)
+    embed.add_field(name="🔹 ID", value=member.id, inline=True)
+    embed.add_field(name="🔹 Аккаунт создан", value=member.created_at.strftime("%d.%m.%Y %H:%M"), inline=True)
+    embed.add_field(name="🔹 Присоединился", value=member.joined_at.strftime("%d.%m.%Y %H:%M"), inline=True)
+    embed.add_field(name="🔹 Высшая роль", value=member.top_role.mention, inline=True)
+    
+    # Добавляем информацию о модераторе (только для владельца)
+    if interaction.user.id == DISCORD_OWNER_ID and db.is_moderator(member.id):
+        embed.add_field(name="🔹 Статус", value="✅ Модератор бота", inline=True)
+    
+    await interaction.response.send_message(embed=embed)
+
+# ===== КОМАНДЫ УПРАВЛЕНИЯ МОДЕРАТОРАМИ =====
+
+@bot.tree.command(name="moderator_add", description="Добавить модератора (только для владельца)")
+@is_owner()
+async def moderator_add_command(interaction: discord.Interaction, member: discord.Member):
+    """Добавить модератора"""
+    try:
+        # Проверяем, не является ли пользователь уже модератором
+        if db.is_moderator(member.id):
+            await interaction.response.send_message("❌ Этот пользователь уже является модератором", ephemeral=True)
+            return
+        
+        # Добавляем модератора в базу
+        db.add_moderator(member.id, member.display_name, interaction.user.id)
+        
+        # Выдаем роль модератора на основном сервере
+        main_guild = bot.get_guild(MAIN_SERVER_ID)
+        if main_guild:
+            main_member = main_guild.get_member(member.id)
+            if main_member:
+                role = main_guild.get_role(MODERATOR_ROLE_ID)
+                if role:
+                    await main_member.add_roles(role)
+        
+        embed = discord.Embed(
+            title="✅ Модератор добавлен",
+            description=f"Пользователь {member.mention} теперь модератор бота",
+            color=0x00ff00
+        )
+        embed.add_field(name="Добавил", value=interaction.user.mention, inline=True)
+        embed.add_field(name="ID пользователя", value=member.id, inline=True)
+        
+        await interaction.response.send_message(embed=embed)
+        logger.info(f"✅ Добавлен модератор: {member.display_name} ({member.id})")
+        
+    except Exception as e:
+        logger.error(f"❌ Ошибка добавления модератора: {e}")
+        await interaction.response.send_message("❌ Ошибка добавления модератора", ephemeral=True)
+
+@bot.tree.command(name="moderator_remove", description="Удалить модератора (только для владельца)")
+@is_owner()
+async def moderator_remove_command(interaction: discord.Interaction, member: discord.Member):
+    """Удалить модератора"""
+    try:
+        # Проверяем, является ли пользователь модератором
+        if not db.is_moderator(member.id):
+            await interaction.response.send_message("❌ Этот пользователь не является модератором", ephemeral=True)
+            return
+        
+        # Удаляем модератора из базы
+        db.remove_moderator(member.id)
+        
+        # Убираем роль модератора на основном сервере
+        main_guild = bot.get_guild(MAIN_SERVER_ID)
+        if main_guild:
+            main_member = main_guild.get_member(member.id)
+            if main_member:
+                role = main_guild.get_role(MODERATOR_ROLE_ID)
+                if role and role in main_member.roles:
+                    await main_member.remove_roles(role)
+        
+        embed = discord.Embed(
+            title="✅ Модератор удален",
+            description=f"Пользователь {member.mention} больше не модератор бота",
+            color=0x00ff00
+        )
+        embed.add_field(name="Удалил", value=interaction.user.mention, inline=True)
+        embed.add_field(name="ID пользователя", value=member.id, inline=True)
+        
+        await interaction.response.send_message(embed=embed)
+        logger.info(f"✅ Удален модератор: {member.display_name} ({member.id})")
+        
+    except Exception as e:
+        logger.error(f"❌ Ошибка удаления модератора: {e}")
+        await interaction.response.send_message("❌ Ошибка удаления модератора", ephemeral=True)
+
+@bot.tree.command(name="moderator_list", description="Показать список модераторов (только для владельца)")
+@is_owner()
+async def moderator_list_command(interaction: discord.Interaction):
+    """Показать список модераторов"""
+    try:
+        moderators = db.get_moderators()
+        
+        if not moderators:
+            embed = discord.Embed(
+                title="👥 Список модераторов",
+                description="Нет добавленных модераторов",
+                color=0xffff00
+            )
+        else:
+            embed = discord.Embed(
+                title="👥 Список модераторов",
+                description=f"Всего модераторов: {len(moderators)}",
+                color=0x00ff00
+            )
+            
+            for mod in moderators:
+                user_id, user_name, added_by, added_at = mod
+                embed.add_field(
+                    name=user_name,
+                    value=f"ID: {user_id}\nДобавил: <@{added_by}>\nДата: {added_at}",
+                    inline=True
+                )
+        
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+        
+    except Exception as e:
+        logger.error(f"❌ Ошибка получения списка модераторов: {e}")
+        await interaction.response.send_message("❌ Ошибка получения списка модераторов", ephemeral=True)
+
+@bot.tree.command(name="moderator_reload", description="Перезагрузить список модераторов (только для владельца)")
+@is_owner()
+async def moderator_reload_command(interaction: discord.Interaction):
+    """Перезагрузить список модераторов"""
+    try:
+        moderators = db.get_moderators()
+        
+        # Обновляем роли на основном сервере
+        main_guild = bot.get_guild(MAIN_SERVER_ID)
+        if main_guild:
+            role = main_guild.get_role(MODERATOR_ROLE_ID)
+            if role:
+                for mod in moderators:
+                    user_id = int(mod[0])
+                    member = main_guild.get_member(user_id)
+                    if member and role not in member.roles:
+                        await member.add_roles(role)
+                        logger.info(f"✅ Выдана роль модератора пользователю {member}")
+        
+        embed = discord.Embed(
+            title="✅ Список модераторов перезагружен",
+            description=f"Обновлены роли для {len(moderators)} модераторов",
+            color=0x00ff00
+        )
+        
+        await interaction.response.send_message(embed=embed)
+        logger.info("✅ Список модераторов перезагружен")
+        
+    except Exception as e:
+        logger.error(f"❌ Ошибка перезагрузки модераторов: {e}")
+        await interaction.response.send_message("❌ Ошибка перезагрузки модераторов", ephemeral=True)
+
+# ===== КОМАНДЫ РАССЫЛКИ =====
+
+@bot.tree.command(name="broadcast_add", description="Добавить текущий канал для рассылки")
+@is_main_server()
+async def broadcast_add_command(interaction: discord.Interaction):
+    """Добавить канал для рассылки"""
+    try:
+        # Проверяем права доступа
+        if not (interaction.user.guild_permissions.administrator or db.is_moderator(interaction.user.id)):
+            await interaction.response.send_message("❌ Недостаточно прав для выполнения этой команды", ephemeral=True)
+            return
+        
+        channel = interaction.channel
+        guild = interaction.guild
+        
+        db.add_channel(channel.id, guild.id, guild.name, channel.name)
+        
+        embed = discord.Embed(
+            title="✅ Канал добавлен в рассылку",
+            description=f"Канал {channel.mention} теперь будет получать рассылку",
+            color=0x00ff00
+        )
+        
+        await interaction.response.send_message(embed=embed)
+        
+    except Exception as e:
+        logger.error(f"❌ Ошибка добавления канала в рассылку: {e}")
+        await interaction.response.send_message("❌ Ошибка добавления канала в рассылку", ephemeral=True)
+
+@bot.tree.command(name="broadcast_remove", description="Удалить текущий канал из рассылки")
+@is_main_server()
+async def broadcast_remove_command(interaction: discord.Interaction):
+    """Удалить канал из рассылки"""
+    try:
+        # Проверяем права доступа
+        if not (interaction.user.guild_permissions.administrator or db.is_moderator(interaction.user.id)):
+            await interaction.response.send_message("❌ Недостаточно прав для выполнения этой команды", ephemeral=True)
+            return
+        
+        channel = interaction.channel
+        
+        db.remove_channel(channel.id)
+        
+        embed = discord.Embed(
+            title="✅ Канал удален из рассылки",
+            description=f"Канал {channel.mention} больше не будет получать рассылку",
+            color=0x00ff00
+        )
+        
+        await interaction.response.send_message(embed=embed)
+        
+    except Exception as e:
+        logger.error(f"❌ Ошибка удаления канала из рассылки: {e}")
+        await interaction.response.send_message("❌ Ошибка удаления канала из рассылки", ephemeral=True)
+
+@bot.tree.command(name="broadcast_list", description="Показать список каналов рассылки")
+@is_main_server()
+async def broadcast_list_command(interaction: discord.Interaction):
+    """Показать список каналов рассылки"""
+    try:
+        # Проверяем права доступа
+        if not (interaction.user.guild_permissions.administrator or db.is_moderator(interaction.user.id)):
+            await interaction.response.send_message("❌ Недостаточно прав для выполнения этой команды", ephemeral=True)
+            return
+        
+        channels = db.get_all_channels()
+        
+        if not channels:
+            embed = discord.Embed(
+                title="📢 Каналы рассылки",
+                description="Нет каналов в списке рассылки",
+                color=0xffff00
+            )
+        else:
+            embed = discord.Embed(
+                title="📢 Каналы рассылки",
+                description=f"Всего каналов: {len(channels)}",
+                color=0x00ff00
+            )
+            
+            for channel in channels:
+                channel_id, server_id, server_name, channel_name, enabled = channel
+                embed.add_field(
+                    name=f"#{channel_name}",
+                    value=f"Сервер: {server_name}\nID: {channel_id}",
+                    inline=True
+                )
+        
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+        
+    except Exception as e:
+        logger.error(f"❌ Ошибка получения списка каналов: {e}")
+        await interaction.response.send_message("❌ Ошибка получения списка каналов", ephemeral=True)
+
+@bot.tree.command(name="broadcast_send", description="Отправить сообщение во все каналы рассылки")
+@is_main_server()
+async def broadcast_send_command(interaction: discord.Interaction, message: str):
+    """Отправить рассылку"""
+    try:
+        # Проверяем права доступа
+        if not (interaction.user.guild_permissions.administrator or db.is_moderator(interaction.user.id)):
+            await interaction.response.send_message("❌ Недостаточно прав для выполнения этой команды", ephemeral=True)
+            return
+        
+        await interaction.response.defer(ephemeral=True)
+        
+        channels = db.get_all_channels()
+        
+        if not channels:
+            await interaction.followup.send("❌ Нет каналов в списке рассылки", ephemeral=True)
+            return
+        
+        # Сохраняем сообщение в базе
+        message_id = db.save_message(
+            message, 
+            interaction.user.id, 
+            interaction.user.display_name
+        )
+        
+        success_count = 0
+        failed_count = 0
+        
+        # Отправляем сообщение во все каналы
+        for channel_data in channels:
+            channel_id, server_id, server_name, channel_name, enabled = channel_data
+            
+            try:
+                channel = bot.get_channel(int(channel_id))
+                if channel:
+                    embed = discord.Embed(
+                        title="📢 ОБЪЯВЛЕНИЕ",
+                        description=message,
+                        color=0xffa500,
+                        timestamp=datetime.datetime.now()
+                    )
+                    embed.set_footer(text=f"От: {interaction.user.display_name}")
+                    
+                    await channel.send(embed=embed)
+                    success_count += 1
+                    logger.info(f"✅ Рассылка отправлена в канал {channel_name} на сервере {server_name}")
+                else:
+                    failed_count += 1
+                    logger.warning(f"❌ Не удалось найти канал {channel_id}")
+                    
+            except Exception as e:
+                failed_count += 1
+                logger.error(f"❌ Ошибка отправки в канал {channel_id}: {e}")
+        
+        # Обновляем счетчик в базе
+        db.update_sent_count(message_id, success_count)
+        
+        # Отправляем отчет
+        embed = discord.Embed(
+            title="📢 Отчет о рассылке",
+            color=0x00ff00
+        )
+        embed.add_field(name="✅ Успешно отправлено", value=success_count, inline=True)
+        embed.add_field(name="❌ Не удалось отправить", value=failed_count, inline=True)
+        embed.add_field(name="📝 Сообщение", value=message[:100] + "..." if len(message) > 100 else message, inline=False)
+        
+        await interaction.followup.send(embed=embed, ephemeral=True)
+        
+    except Exception as e:
+        logger.error(f"❌ Ошибка отправки рассылки: {e}")
+        await interaction.followup.send("❌ Ошибка отправки рассылки", ephemeral=True)
+
+# ===== КОМАНДЫ УПРАВЛЕНИЯ =====
+
+@bot.tree.command(name="clear", description="Очистить сообщения")
+@can_use_management_commands()
+async def clear_command(interaction: discord.Interaction, amount: int = 10):
+    """Очистить сообщения"""
+    try:
+        # Дополнительная проверка безопасности
+        if not interaction.user.guild_permissions.manage_messages:
+            await interaction.response.send_message("❌ Недостаточно прав для управления сообщениями", ephemeral=True)
+            return
+        
+        if amount > 100:
+            await interaction.response.send_message("❌ Нельзя удалить больше 100 сообщений за раз", ephemeral=True)
+            return
+        
+        await interaction.response.defer(ephemeral=True)
+        
+        deleted = await interaction.channel.purge(limit=amount)
+        
+        embed = discord.Embed(
+            title="✅ Сообщения удалены",
+            description=f"Удалено {len(deleted)} сообщений",
+            color=0x00ff00
+        )
+        
+        await interaction.followup.send(embed=embed, ephemeral=True)
+        
+    except Exception as e:
+        logger.error(f"❌ Ошибка очистки сообщений: {e}")
+        await interaction.followup.send("❌ Ошибка очистки сообщений", ephemeral=True)
+
+@bot.tree.command(name="ban", description="Забанить пользователя")
+@can_use_management_commands()
+async def ban_command(interaction: discord.Interaction, member: discord.Member, reason: str = "Не указана"):
+    """Забанить пользователя"""
+    try:
+        # Дополнительная проверка безопасности
+        if not interaction.user.guild_permissions.ban_members:
+            await interaction.response.send_message("❌ Недостаточно прав для бана пользователей", ephemeral=True)
+            return
+        
+        # Защита от бана на других серверах
+        if member.guild.id != interaction.guild.id:
+            await interaction.response.send_message("❌ Нельзя банить пользователей с других серверов", ephemeral=True)
+            return
+        
+        await member.ban(reason=reason)
+        
+        embed = discord.Embed(
+            title="✅ Пользователь забанен",
+            color=0x00ff00
+        )
+        embed.add_field(name="👤 Пользователь", value=member.mention, inline=True)
+        embed.add_field(name="🔨 Модератор", value=interaction.user.mention, inline=True)
+        embed.add_field(name="📝 Причина", value=reason, inline=False)
+        
+        await interaction.response.send_message(embed=embed)
+        
+    except Exception as e:
+        logger.error(f"❌ Ошибка бана пользователя: {e}")
+        await interaction.response.send_message("❌ Ошибка бана пользователя", ephemeral=True)
+
+@bot.tree.command(name="kick", description="Кикнуть пользователя")
+@can_use_management_commands()
+async def kick_command(interaction: discord.Interaction, member: discord.Member, reason: str = "Не указана"):
+    """Кикнуть пользователя"""
+    try:
+        # Дополнительная проверка безопасности
+        if not interaction.user.guild_permissions.kick_members:
+            await interaction.response.send_message("❌ Недостаточно прав для кика пользователей", ephemeral=True)
+            return
+        
+        # Защита от кика на других серверах
+        if member.guild.id != interaction.guild.id:
+            await interaction.response.send_message("❌ Нельзя кикать пользователей с других серверов", ephemeral=True)
+            return
+        
+        await member.kick(reason=reason)
+        
+        embed = discord.Embed(
+            title="✅ Пользователь кикнут",
+            color=0x00ff00
+        )
+        embed.add_field(name="👤 Пользователь", value=member.mention, inline=True)
+        embed.add_field(name="🔨 Модератор", value=interaction.user.mention, inline=True)
+        embed.add_field(name="📝 Причина", value=reason, inline=False)
+        
+        await interaction.response.send_message(embed=embed)
+        
+    except Exception as e:
+        logger.error(f"❌ Ошибка кика пользователя: {e}")
+        await interaction.response.send_message("❌ Ошибка кика пользователя", ephemeral=True)
+
+@bot.tree.command(name="mute", description="Заглушить пользователя")
+@can_use_management_commands()
+async def mute_command(interaction: discord.Interaction, member: discord.Member, minutes: int = 10, reason: str = "Не указана"):
+    """Заглушить пользователя"""
+    try:
+        # Дополнительная проверка безопасности
+        if not interaction.user.guild_permissions.moderate_members:
+            await interaction.response.send_message("❌ Недостаточно прав для мута пользователей", ephemeral=True)
+            return
+        
+        # Защита от мута на других серверах
+        if member.guild.id != interaction.guild.id:
+            await interaction.response.send_message("❌ Нельзя мутить пользователей с других серверов", ephemeral=True)
+            return
+        
+        duration = datetime.timedelta(minutes=minutes)
+        await member.timeout(duration, reason=reason)
+        
+        embed = discord.Embed(
+            title="✅ Пользователь заглушен",
+            color=0x00ff00
+        )
+        embed.add_field(name="👤 Пользователь", value=member.mention, inline=True)
+        embed.add_field(name="⏱ Длительность", value=f"{minutes} минут", inline=True)
+        embed.add_field(name="🔨 Модератор", value=interaction.user.mention, inline=True)
+        embed.add_field(name="📝 Причина", value=reason, inline=False)
+        
+        await interaction.response.send_message(embed=embed)
+        
+    except Exception as e:
+        logger.error(f"❌ Ошибка мута пользователя: {e}")
+        await interaction.response.send_message("❌ Ошибка мута пользователя", ephemeral=True)
+
+# ===== ЗАПУСК БОТА =====
+
+async def main():
+    """Основная функция запуска"""
+    try:
+        logger.info("🚀 Запуск Discord бота...")
+        await bot.start(DISCORD_TOKEN)
+    except KeyboardInterrupt:
+        logger.info("⏹ Остановка бота...")
+    except Exception as e:
+        logger.error(f"❌ Критическая ошибка: {e}")
+    finally:
+        if not bot.is_closed():
+            await bot.close()
+
+if __name__ == "__main__":
+    asyncio.run(main())
